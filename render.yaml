@@ -3,7 +3,7 @@ services:
   - type: web
     name: weather-aware-truck-routing
     runtime: docker
-    plan: starter
+    plan: free
     healthCheckPath: /api/health
     envVars:
       - key: DJANGO_SECRET_KEY
