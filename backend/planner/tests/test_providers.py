@@ -276,3 +276,38 @@ class RouteCacheTests(SimpleTestCase):
         self.assertEqual([r.summary for r in first], [r.summary for r in second])
         providers.fetch_routes(DALLAS, (39.0, -104.0))
         self.assertEqual(get.call_count, 2)
+
+
+class RateLimitRetryTests(SimpleTestCase):
+    """A 429 with a long Retry-After must fail fast, not sleep inside urllib3."""
+
+    def test_rate_limit_with_retry_after_returns_immediately(self):
+        import threading
+        import time
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        hits = []
+
+        class RateLimited(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(1)
+                self.send_response(429)
+                self.send_header("Retry-After", "600")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), RateLimited)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        session = requests.Session()
+        session.mount("http://", providers.SESSION.get_adapter("https://example.com"))
+        started = time.monotonic()
+        with patch.object(providers, "SESSION", session), self.assertRaisesMessage(ProviderError, "rate limit"):
+            providers._get_json("Open-Meteo", f"http://127.0.0.1:{server.server_port}/", {})
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(len(hits), 1)
