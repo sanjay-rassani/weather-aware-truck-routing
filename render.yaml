@@ -1,0 +1,12 @@
+# Render Blueprint: New > Blueprint, select this repo. You'll be asked for MAPBOX_TOKEN.
+services:
+  - type: web
+    name: weather-aware-truck-routing
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: MAPBOX_TOKEN
+        sync: false
