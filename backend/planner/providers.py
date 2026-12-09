@@ -34,10 +34,13 @@ WEATHER_VARIABLES = ("wind_speed_10m", "wind_gusts_10m", "rain", "showers", "sno
 
 # One shared session reuses TLS connections. Retries cover dropped connections and transient
 # gateway errors; 429 is not retried, since retrying a rate limit only makes it worse.
+# respect_retry_after_header=False matters: by default urllib3 also retries a 429 or 503 that
+# carries Retry-After, sleeping for however long the header says, which can hang a request for
+# minutes. We'd rather report the rate limit right away.
 SESSION = requests.Session()
 SESSION.mount("https://", HTTPAdapter(max_retries=Retry(
     total=2, connect=2, read=1, backoff_factor=0.5, status_forcelist=(502, 503, 504), allowed_methods=("GET",),
-    raise_on_status=False,
+    raise_on_status=False, respect_retry_after_header=False,
 ), pool_maxsize=8))
 
 
