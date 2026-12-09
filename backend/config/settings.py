@@ -19,6 +19,7 @@ INSTALLED_APPS: list[str] = []
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "django.middleware.gzip.GZipMiddleware",  # route geometry is large; gzip cuts it ~4x
     "django.middleware.common.CommonMiddleware",
 ]
 
@@ -27,7 +28,14 @@ WSGI_APPLICATION = "config.wsgi.application"
 
 DATABASES: dict = {}
 
-CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+# In-process cache for forecasts (one entry per grid cell, ~3 KB each) and routes. The default
+# limit of 300 entries is smaller than a single long trip's weather cells, so raise it.
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "OPTIONS": {"MAX_ENTRIES": 10_000},
+    }
+}
 
 USE_TZ = True
 TIME_ZONE = "UTC"
