@@ -2,7 +2,11 @@
 
 A React + Django app that helps a truck driver choose the safest of three routes. It checks the forecast **at the time the truck will actually reach each checkpoint**, applies the assessment's weather and load rules, and recommends a route by Severe miles, High miles, average risk and travel time.
 
-**Live app:** _add Render URL_ · **Walkthrough:** _add Loom URL_
+**Live app:** https://weather-aware-truck-routing-xgs2.onrender.com/
+
+**Walkthrough (Loom):** [Part 1](https://www.loom.com/share/7a13aeb158b14b5a8e20b1d7f92cd262) · [Part 2](https://www.loom.com/share/e5288f29472947ce98cc33f4bb1612fb) · [Part 3](https://www.loom.com/share/aa1702905fb848788aeba141b209e117)
+
+> The free Render plan sleeps when idle, so the first load can take about a minute.
 
 ![Route comparison with checkpoint details](docs/screenshot.png)
 
