@@ -2,12 +2,13 @@ import json
 from datetime import timedelta
 
 from django import forms
+from django.conf import settings
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from planner import geo, providers
-from planner.planner import INTERVAL_CHOICES, plan_trip
+from planner.planner import INTERVAL_CHOICES, forecast_request, plan_trip
 
 MAX_LOAD_LB = 80_000  # US federal gross weight limit; no legal load can exceed it
 PAST_TOLERANCE = timedelta(hours=1)
@@ -55,30 +56,59 @@ def health(request):
     return JsonResponse({"status": "ok"})
 
 
-@require_POST
-def plan(request):
+def _parse_trip(request) -> tuple[dict | None, dict | None, JsonResponse | None]:
+    """(JSON body, validated trip arguments, None), or (None, None, error response)."""
     try:
         body = json.loads(request.body)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return error("Request body must be JSON.", 400)
+        return None, None, error("Request body must be JSON.", 400)
     if not isinstance(body, dict):
-        return error("Request body must be a JSON object.", 400)
+        return None, None, error("Request body must be a JSON object.", 400)
 
     form = PlanForm(body)
     if not form.is_valid():
         fields = {name: errors[0] for name, errors in form.errors.items() if name != "__all__"}
         message = form.errors.get("__all__", ["Please correct the highlighted fields."])[0]
-        return error(message, 400, fields)
+        return None, None, error(message, 400, fields)
 
     data = form.cleaned_data
+    trip = {
+        "origin": (data["origin_lat"], data["origin_lon"]),
+        "destination": (data["destination_lat"], data["destination_lon"]),
+        "departure": data["departure"],
+        "interval_miles": data["interval_miles"],
+    }
+    return body, {**trip, "load_lb": data["load_lb"]}, None
+
+
+@require_POST
+def forecasts(request):
+    """Step 1 of planning: which forecasts the browser should fetch from Open-Meteo.
+
+    The browser fetches them from its own IP, so each visitor uses their own free Open-Meteo
+    quota: cloud hosts share outbound IPs whose free quota other apps exhaust. With a paid
+    OPEN_METEO_API_KEY the server fetches instead, and the browser goes straight to /api/plan.
+    """
+    _, trip, problem = _parse_trip(request)
+    if problem:
+        return problem
+    if settings.OPEN_METEO_API_KEY:
+        return JsonResponse({"source": "server"})
+    trip.pop("load_lb")
     try:
-        result = plan_trip(
-            origin=(data["origin_lat"], data["origin_lon"]),
-            destination=(data["destination_lat"], data["destination_lon"]),
-            departure=data["departure"],
-            load_lb=data["load_lb"],
-            interval_miles=data["interval_miles"],
-        )
+        return JsonResponse({"source": "browser", **forecast_request(**trip)})
+    except providers.ProviderError as exc:
+        return error(str(exc), exc.status)
+
+
+@require_POST
+def plan(request):
+    """Step 2: score and rank the routes, using the browser's forecasts if it sent any."""
+    body, trip, problem = _parse_trip(request)
+    if problem:
+        return problem
+    try:
+        result = plan_trip(**trip, forecasts=body.get("forecasts"))
     except providers.ProviderError as exc:
         return error(str(exc), exc.status)
     return JsonResponse(result)

@@ -43,6 +43,9 @@ CACHES = {
 }
 
 USE_TZ = True
+
+# /api/plan receives the browser-fetched forecasts: ~1 MB for a long trip at 10-mile checkpoints.
+DATA_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024
 TIME_ZONE = "UTC"
 
 # The React build (frontend/dist) is served from the site root by WhiteNoise: one process, one

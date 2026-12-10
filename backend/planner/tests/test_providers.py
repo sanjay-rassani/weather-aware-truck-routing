@@ -276,3 +276,89 @@ class RouteCacheTests(SimpleTestCase):
         self.assertEqual([r.summary for r in first], [r.summary for r in second])
         providers.fetch_routes(DALLAS, (39.0, -104.0))
         self.assertEqual(get.call_count, 2)
+
+
+class RateLimitRetryTests(SimpleTestCase):
+    """A 429 with a long Retry-After must fail fast, not sleep inside urllib3."""
+
+    def test_rate_limit_with_retry_after_returns_immediately(self):
+        import threading
+        import time
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        hits = []
+
+        class RateLimited(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(1)
+                self.send_response(429)
+                self.send_header("Retry-After", "600")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), RateLimited)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        session = requests.Session()
+        session.mount("http://", providers.SESSION.get_adapter("https://example.com"))
+        started = time.monotonic()
+        with patch.object(providers, "SESSION", session), self.assertRaisesMessage(ProviderError, "rate limit"):
+            providers._get_json("Open-Meteo", f"http://127.0.0.1:{server.server_port}/", {})
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(len(hits), 1)
+
+
+class ParseForecastTests(SimpleTestCase):
+    CELLS = [(40.0, -100.0), (40.2, -100.2)]
+
+    def item(self, lat=40.0, lon=-100.0, hours=2, **overrides):
+        hourly = {name: [1.5] * (hours + 1) for name in providers.WEATHER_VARIABLES}
+        return {"lat": lat, "lon": lon, "hourly": {**hourly, "time": ["ignored"], **overrides}}
+
+    def test_valid_forecasts_are_keyed_by_cell(self):
+        found = providers.parse_forecasts([self.item(), self.item(40.2, -100.2, snowfall=[None, 0, 2])], self.CELLS, 2)
+        self.assertEqual(set(found), set(self.CELLS))
+        self.assertEqual(found[(40.2, -100.2)]["snowfall"], [None, 0, 2])
+        self.assertNotIn("time", found[(40.0, -100.0)])
+
+    def test_whole_degrees_sent_as_integers_still_match(self):
+        found = providers.parse_forecasts([self.item(lat=40, lon=-100)], self.CELLS, 2)  # JS sends 40.0 as 40
+        self.assertEqual(found[(40.0, -100.0)]["rain"], [1.5, 1.5, 1.5])
+
+    def test_cells_we_did_not_ask_for_are_ignored(self):
+        found = providers.parse_forecasts([self.item(), self.item(10, 10)], self.CELLS, 2)
+        self.assertEqual(list(found), [(40.0, -100.0)])
+
+    def test_no_matching_cell_is_an_error(self):
+        with self.assertRaisesMessage(ProviderError, "doesn't match") as ctx:
+            providers.parse_forecasts([self.item(10, 10)], self.CELLS, 2)
+        self.assertEqual(ctx.exception.status, 400)
+
+    def test_invalid_payloads_are_rejected(self):
+        cases = {
+            "not a list": {"lat": 40.0},
+            "item not an object": ["x"],
+            "missing variable": [{"lat": 40.0, "lon": -100.0, "hourly": {"rain": [1, 1, 1]}}],
+            "unhashable cell": [{"lat": [40.0], "lon": -100.0, "hourly": {}}],
+            "wrong length": [self.item(rain=[1, 1])],
+            "not a list of values": [self.item(rain="1,1,1")],
+            "negative": [self.item(rain=[0, -1, 0])],
+            "implausible": [self.item(wind_speed_10m=[0, 9999, 0])],
+            "boolean": [self.item(rain=[0, True, 0])],
+            "string number": [self.item(rain=[0, "1", 0])],
+            "infinite": [self.item(rain=[0, float("inf"), 0])],
+        }
+        for name, payload in cases.items():
+            with self.subTest(name), self.assertRaisesMessage(ProviderError, "invalid") as ctx:
+                providers.parse_forecasts(payload, self.CELLS, 2)
+            self.assertEqual(ctx.exception.status, 400)
+
+    def test_weather_params_cover_the_window_inclusive(self):
+        params = providers.weather_params(datetime(2026, 12, 10, 14, tzinfo=timezone.utc), 49)
+        self.assertEqual((params["start_hour"], params["end_hour"]), ("2026-12-10T14:00", "2026-12-12T15:00"))
+        self.assertEqual(params["hourly"], "wind_speed_10m,wind_gusts_10m,rain,showers,snowfall")
