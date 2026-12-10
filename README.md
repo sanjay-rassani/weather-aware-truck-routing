@@ -20,18 +20,29 @@ A React + Django app that helps a truck driver choose the safest of three routes
 ## How it works
 
 ```
-POST /api/plan
-  1. Routes       Mapbox Directions: up to 3 distinct routes (see "Getting three routes")
+POST /api/forecasts   (server)
+  1. Routes       Mapbox Directions: up to 3 distinct routes (see "Getting three routes"), cached 30 min
   2. Checkpoints  every 10/25/50 mi along each route, plus the destination
-  3. ETAs         departure + driving time to that point, from Mapbox's per-segment durations
-  4. Weather      Open-Meteo hourly forecast, one fetch for every checkpoint and heatmap cell
-  5. Risk         each checkpoint classified at its ETA using the risk and load rules
-  6. Summaries    miles per risk level, average risk
-  7. Ranking      priority order, plus an explanation
-  8. Heatmap      risk level per corridor cell for each hour 0–48 after departure
+  3. Cells        the weather grid cells and time window those checkpoints and the heatmap need
+Browser
+  4. Weather      fetches those cells' hourly forecasts from Open-Meteo, 100 per request
+POST /api/plan        (server, with the forecasts)
+  5. ETAs         departure + driving time to that point, from Mapbox's per-segment durations
+  6. Risk         each checkpoint classified at its ETA using the risk and load rules
+  7. Summaries    miles per risk level, average risk
+  8. Ranking      priority order, plus an explanation
+  9. Heatmap      risk level per corridor cell for each hour 0–48 after departure
 ```
 
-All logic runs in the backend. The frontend only displays the result, and moving the slider makes no network requests.
+All the logic (routes, ETAs, risk, ranking) runs in the backend. The frontend displays the result, and moving the slider makes no network requests.
+
+### Why the browser fetches the weather
+
+Open-Meteo's free tier limits requests per IP address. Cloud hosts like Render send all outbound traffic from IPs shared by many apps, and on the deployed app those IPs were already over Open-Meteo's quota, so every plan failed. Fetching from the browser gives each visitor their own quota. Open-Meteo needs no key, so no secret reaches the browser, and the Mapbox token stays on the server.
+
+The backend still owns the request: it tells the browser exactly which URL, parameters and cells to fetch. It then validates the returned forecasts strictly: only cells it asked for, one finite, plausible number (or null) per hour, the right variables. A visitor who tampered with the data would only mislead themselves.
+
+If `OPEN_METEO_API_KEY` is set, or a client calls `/api/plan` without forecasts, the server fetches the weather itself, using the same code path that's tested.
 
 ### Risk rules (`backend/planner/risk.py`)
 
@@ -94,13 +105,14 @@ Mapbox returns at most two alternatives, and often fewer (Dallas → Denver gets
 |---|---|---|---|
 | [Mapbox Directions API](https://docs.mapbox.com/api/navigation/directions/) | Routes, per-segment durations and distances | `MAPBOX_TOKEN` (server-side only) | Free monthly tier; at most 2 alternatives per request; car profile, so durations are car-based |
 | [Mapbox Geocoding API v6](https://docs.mapbox.com/api/search/geocoding/) | Address autocomplete (US only) | same token, proxied through `/api/geocode` | Free monthly tier |
-| [Open-Meteo Forecast API](https://open-meteo.com/en/docs) | Hourly wind, gusts, rain, showers, snowfall | none (optional `OPEN_METEO_API_KEY` for the paid endpoint) | Free tier: non-commercial, < 10,000 calls/day, 600/min; **each location counts as a call** |
+| [Open-Meteo Forecast API](https://open-meteo.com/en/docs) | Hourly wind, gusts, rain, showers, snowfall | none: fetched by the visitor's browser (optional `OPEN_METEO_API_KEY` switches to server-side fetching from the paid endpoint) | Free tier: non-commercial, < 10,000 calls/day, 600/min; **each location counts as a call** |
 | [MapLibre GL JS](https://maplibre.org/) | WebGL map, routes, checkpoints, heatmap | none | Open source |
 | [OpenFreeMap](https://openfreemap.org/) | Basemap tiles (Positron style) | none | Free, no key |
 
 To stay within Open-Meteo's quota:
-- Weather is fetched once per unique grid cell: 0.1° for checkpoints, 0.2° for the heatmap. Overlapping routes share cells.
-- Up to 100 locations go in each request.
+- Weather is fetched once per unique grid cell: 0.1° for checkpoints, 0.2° for the heatmap. Overlapping routes share cells. A Denver → Salt Lake City plan needs about 300 cells.
+- Up to 100 locations go in each request, two requests at a time, checkpoint cells first.
+- A coast-to-coast trip at 10-mile checkpoints needs about 1,150 cells, more than the 600-per-minute limit. On the first rate-limit response the browser says so, waits a minute once, and carries on. If a batch still fails, only those cells become Unknown, and heatmap cells are lost before checkpoint cells.
 - Forecasts and routes are cached in memory for 30 minutes, so changing only the load or interval returns in well under a second.
 
 Python dependencies: Django, requests, gunicorn, whitenoise, python-dotenv. JavaScript dependencies: React and maplibre-gl.
@@ -113,13 +125,14 @@ backend/
   planner/
     risk.py          thresholds, load rules, reasons (no I/O; fully unit-tested)
     geo.py           distances, checkpoints, ETA interpolation, corridor points, route overlap
-    providers.py     Mapbox and Open-Meteo clients: retries, timeouts, caching, user-safe errors
-    planner.py       plan_trip(): the pipeline above, ranking, explanation, heatmap
-    views.py         /api/plan, /api/geocode, /api/health with input validation
-    tests/           95 tests
+    providers.py     Mapbox and Open-Meteo clients: retries, timeouts, caching, user-safe errors,
+                     validation of browser-sent forecasts
+    planner.py       forecast_request() and plan_trip(): the pipeline above, ranking, explanation, heatmap
+    views.py         /api/forecasts, /api/plan, /api/geocode, /api/health with input validation
+    tests/           110 tests
 frontend/src/
   App.jsx            page state (plain useState)
-  api.js             API client
+  api.js             API client, including the browser-side Open-Meteo fetch
   display.js         risk and route colours, formatting
   components/        TripForm, PlaceInput, RouteList, RouteMap, ForecastSlider
 Dockerfile           builds React, then serves the API and app with gunicorn
@@ -130,7 +143,9 @@ There's no database, because nothing needs to be stored.
 
 ## API
 
-`POST /api/plan`
+`POST /api/forecasts` takes the trip below and returns what the browser should fetch: `{"source": "browser", "url", "params", "cells": [[lat, lon], …], "batch_size"}`, or `{"source": "server"}` if the server has a paid Open-Meteo key.
+
+`POST /api/plan` takes the same trip, plus optional `"forecasts": [{"lat", "lon", "hourly": {variable: [hourly values]}}]` with one item per requested cell.
 
 ```json
 { "origin_lat": 39.74, "origin_lon": -104.99, "destination_lat": 40.76, "destination_lon": -111.89,
@@ -139,7 +154,7 @@ There's no database, because nothing needs to be stored.
 
 - **200:** `recommendation` (route id and reasons), `routes` (summary, geometry, checkpoints, hourly truck positions), `heatmap` (cells with 49 hourly risk levels) and `warnings`.
 - **Validation:** load 0–80,000 lb; interval 10, 25 or 50; departure from 1 hour ago to 7 days ahead; origin and destination must differ.
-- **Errors:** `400` invalid input (one message per field), `422` no drivable route, `502` an external service failed. Messages never include API keys.
+- **Errors:** `400` invalid input (one message per field) or invalid forecasts, `422` no drivable route, `502` an external service failed or rate-limited us (reported immediately, never waited on). Messages never include API keys.
 
 `GET /api/geocode?q=denver` returns up to 5 US places. `GET /api/health` is the health check.
 

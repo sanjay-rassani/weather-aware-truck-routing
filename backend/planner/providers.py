@@ -242,17 +242,25 @@ def fetch_weather(cells: list[geo.LatLon], start: datetime, hours: int) -> dict[
     return found
 
 
-def _fetch_batch(cells: list[geo.LatLon], start: datetime, hours: int) -> list[Series] | ProviderError:
+def weather_params(start: datetime, hours: int) -> dict:
+    """Open-Meteo query for [start, start + hours], minus the coordinates. The browser uses the
+    same parameters, so both weather sources return identical data."""
     end = start + timedelta(hours=hours)
-    params = {
-        "latitude": ",".join(str(lat) for lat, _ in cells),
-        "longitude": ",".join(str(lon) for _, lon in cells),
+    return {
         "hourly": ",".join(WEATHER_VARIABLES),
         "wind_speed_unit": "mph",
         "precipitation_unit": "inch",
         "timezone": "GMT",
         "start_hour": f"{start:%Y-%m-%dT%H:00}",
         "end_hour": f"{end:%Y-%m-%dT%H:00}",
+    }
+
+
+def _fetch_batch(cells: list[geo.LatLon], start: datetime, hours: int) -> list[Series] | ProviderError:
+    params = {
+        "latitude": ",".join(str(lat) for lat, _ in cells),
+        "longitude": ",".join(str(lon) for _, lon in cells),
+        **weather_params(start, hours),
     }
     url = OPEN_METEO_URL
     if settings.OPEN_METEO_API_KEY:
@@ -269,6 +277,47 @@ def _fetch_batch(cells: list[geo.LatLon], start: datetime, hours: int) -> list[S
         return error
     except (KeyError, TypeError):
         return ProviderError("Open-Meteo returned an invalid response.")
+
+
+MAX_PLAUSIBLE_VALUE = 500  # far above any real wind (mph) or hourly precipitation (inches)
+
+
+def parse_forecasts(forecasts: object, cells: list[geo.LatLon], hours: int) -> dict[geo.LatLon, Series]:
+    """Validate Open-Meteo results that the browser fetched and sent to us.
+
+    Each item is {"lat", "lon", "hourly"}: a cell we asked for and Open-Meteo's `hourly` object.
+    Values must be finite, plausible numbers or null, one per hour of the window. Cells we didn't
+    ask for are ignored (routes may have been recomputed since); cells with no data become Unknown.
+    """
+    invalid = ProviderError("Weather data sent by the browser is invalid. Please plan the trip again.", status=400)
+    if not isinstance(forecasts, list):
+        raise invalid
+    wanted = set(cells)
+    found: dict[geo.LatLon, Series] = {}
+    for item in forecasts:
+        try:
+            cell, hourly = (item["lat"], item["lon"]), item["hourly"]
+            if cell not in wanted:
+                continue
+            series = {name: hourly[name] for name in WEATHER_VARIABLES}
+        except (KeyError, TypeError):
+            raise invalid from None
+        for values in series.values():
+            if not isinstance(values, list) or len(values) != hours + 1 or not all(map(_plausible, values)):
+                raise invalid
+        found[cell] = series
+    if not found:
+        raise ProviderError("Weather data doesn't match the planned routes. Please plan the trip again.", status=400)
+    return found
+
+
+def _plausible(value: object) -> bool:
+    if value is None:
+        return True
+    return (
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+        and math.isfinite(value) and 0 <= value <= MAX_PLAUSIBLE_VALUE
+    )
 
 
 def reading_at(series: Series, elapsed_seconds: float) -> Reading:

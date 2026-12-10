@@ -29,24 +29,55 @@ RANKING = (
 )
 
 
+def _prepare(origin: geo.LatLon, destination: geo.LatLon, departure: datetime, interval_miles: int) -> dict:
+    """Routes, their checkpoints, and the weather grid cells and time window needed to score them."""
+    options = providers.fetch_routes(origin, destination)
+    stops = [geo.checkpoints(option.track, interval_miles) for option in options]
+    corridor = _corridor_cells(options)
+    checkpoint_cells = [geo.snap(stop.point, CHECKPOINT_GRID_DEG) for route in stops for stop in route]
+
+    # One weather window covers every checkpoint ETA and the 0-48 h slider.
+    window_start = departure.replace(minute=0, second=0, microsecond=0)
+    longest_hours = max(option.track.total_seconds for option in options) / 3600
+    return {
+        "options": options,
+        "stops": stops,
+        "corridor": corridor,
+        "cells": list(dict.fromkeys(checkpoint_cells + corridor)),
+        "window_start": window_start,
+        "window_hours": max(FORECAST_HOURS, math.ceil(longest_hours)) + 1,
+    }
+
+
+def forecast_request(origin: geo.LatLon, destination: geo.LatLon, departure: datetime, interval_miles: int) -> dict:
+    """What the browser should fetch from Open-Meteo: the URL, query parameters and grid cells."""
+    trip = _prepare(origin, destination, departure, interval_miles)
+    return {
+        "url": providers.OPEN_METEO_URL,
+        "params": providers.weather_params(trip["window_start"], trip["window_hours"]),
+        "cells": [[lat, lon] for lat, lon in trip["cells"]],
+        "batch_size": providers.WEATHER_BATCH_SIZE,
+    }
+
+
 def plan_trip(
     origin: geo.LatLon,
     destination: geo.LatLon,
     departure: datetime,
     load_lb: int,
     interval_miles: int,
+    forecasts: list | None = None,
 ) -> dict:
-    options = providers.fetch_routes(origin, destination)
-    stops = [geo.checkpoints(option.track, interval_miles) for option in options]
-    corridor = _corridor_cells(options)
-
-    # One weather window covers every checkpoint ETA and the 0-48 h slider.
-    window_start = departure.replace(minute=0, second=0, microsecond=0)
+    """Score and rank the routes. `forecasts` are browser-fetched Open-Meteo results; without
+    them the server fetches the weather itself."""
+    trip = _prepare(origin, destination, departure, interval_miles)
+    options, stops, corridor = trip["options"], trip["stops"], trip["corridor"]
+    window_start, window_hours = trip["window_start"], trip["window_hours"]
     offset = (departure - window_start).total_seconds()  # departure's position inside the first hour
-    longest_hours = max(option.track.total_seconds for option in options) / 3600
-    window_hours = max(FORECAST_HOURS, math.ceil(longest_hours)) + 1
-    checkpoint_cells = [geo.snap(stop.point, CHECKPOINT_GRID_DEG) for route in stops for stop in route]
-    weather = providers.fetch_weather(checkpoint_cells + corridor, window_start, window_hours)
+    if forecasts is None:
+        weather = providers.fetch_weather(trip["cells"], window_start, window_hours)
+    else:
+        weather = providers.parse_forecasts(forecasts, trip["cells"], window_hours)
 
     routes = [
         _build_route(ROUTE_NAMES[i], option, stops[i], weather, departure, offset, load_lb)
