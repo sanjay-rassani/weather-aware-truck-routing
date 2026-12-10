@@ -123,3 +123,48 @@ class GeocodeViewTests(SimpleTestCase):
         response = self.client.get("/api/geocode", {"q": "denver"})
         self.assertEqual(response.status_code, 502)
         self.assertEqual(response.json(), {"error": "Mapbox Geocoding is unreachable."})
+
+
+@patch("planner.views.forecast_request", return_value={"url": "u", "params": {}, "cells": [[40.0, -100.0]], "batch_size": 100})
+class ForecastViewTests(SimpleTestCase):
+    def post(self, body):
+        return self.client.post("/api/forecasts", json.dumps(body), content_type="application/json")
+
+    def test_returns_what_the_browser_should_fetch(self, forecast_request):
+        response = self.post(valid_body())
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["source"], "browser")
+        self.assertEqual(response.json()["cells"], [[40.0, -100.0]])
+        kwargs = forecast_request.call_args.kwargs
+        self.assertEqual((kwargs["origin"], kwargs["interval_miles"]), ((32.78, -96.80), 25))
+        self.assertNotIn("load_lb", kwargs)
+
+    def test_paid_key_means_the_server_fetches(self, forecast_request):
+        with self.settings(OPEN_METEO_API_KEY="paid"):
+            response = self.post(valid_body())
+        self.assertEqual(response.json(), {"source": "server"})
+        forecast_request.assert_not_called()
+
+    def test_validates_like_plan(self, forecast_request):
+        response = self.post(valid_body(load_lb=-1))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("load_lb", response.json()["fields"])
+        self.assertEqual(self.client.post("/api/forecasts", "{", content_type="application/json").status_code, 400)
+
+    def test_provider_error_maps_to_its_status(self, forecast_request):
+        forecast_request.side_effect = ProviderError("No drivable route found.", status=422)
+        response = self.post(valid_body())
+        self.assertEqual((response.status_code, response.json()["error"]), (422, "No drivable route found."))
+
+
+@patch("planner.views.plan_trip", return_value={"routes": []})
+class PlanWithForecastsTests(SimpleTestCase):
+    def test_forecasts_are_passed_through(self, plan_trip):
+        forecasts = [{"lat": 40.0, "lon": -100.0, "hourly": {}}]
+        response = self.client.post("/api/plan", json.dumps(valid_body(forecasts=forecasts)), content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(plan_trip.call_args.kwargs["forecasts"], forecasts)
+
+    def test_without_forecasts_the_server_fetches(self, plan_trip):
+        self.client.post("/api/plan", json.dumps(valid_body()), content_type="application/json")
+        self.assertIsNone(plan_trip.call_args.kwargs["forecasts"])

@@ -1,3 +1,4 @@
+import json
 import math
 from datetime import datetime, timezone
 from unittest.mock import patch
@@ -214,3 +215,42 @@ class PlanTripTests(SimpleTestCase):
         with patch("planner.planner.providers.fetch_routes", side_effect=ProviderError("down")):
             with self.assertRaisesMessage(ProviderError, "down"):
                 planner.plan_trip((40, -100), (41, -100), DEPARTURE, 0, 25)
+
+
+class BrowserForecastTests(SimpleTestCase):
+    """The browser fetches forecasts (from its own IP) and sends them to plan_trip."""
+
+    routes = [route_option(-100, mph=50), route_option(-99.5, mph=60)]
+
+    def request(self):
+        with patch("planner.planner.providers.fetch_routes", return_value=self.routes):
+            return planner.forecast_request((40, -100), (41.4, -100), DEPARTURE, 25)
+
+    def browser_forecasts(self, request, weather):
+        """What api.js sends: one item per requested cell, after a JSON round trip."""
+        cells = [tuple(cell) for cell in request["cells"]]
+        series = weather(cells, None, planner.FORECAST_HOURS + 1)
+        items = [{"lat": lat, "lon": lon, "hourly": series[(lat, lon)]} for lat, lon in cells]
+        return json.loads(json.dumps(items))
+
+    def test_request_lists_unique_cells_and_the_open_meteo_query(self):
+        request = self.request()
+        self.assertEqual(request["url"], "https://api.open-meteo.com/v1/forecast")
+        self.assertEqual(request["batch_size"], 100)
+        self.assertEqual(request["params"]["start_hour"], "2026-12-10T14:00")
+        self.assertEqual(request["params"]["end_hour"], "2026-12-12T15:00")  # 48 h slider + 1
+        self.assertEqual(request["params"]["wind_speed_unit"], "mph")
+        cells = [tuple(cell) for cell in request["cells"]]
+        self.assertEqual(len(cells), len(set(cells)))
+        self.assertIn(geo.snap((40, -100), planner.CHECKPOINT_GRID_DEG), cells)
+
+    def test_browser_forecasts_give_the_same_plan_as_server_forecasts(self):
+        weather = weather_by(wind=lambda cell, hour: 30.0 if cell[1] > -99.8 else 5.0)
+        server, _ = run_plan(self.routes, weather)
+        forecasts = self.browser_forecasts(self.request(), weather)
+        with patch("planner.planner.providers.fetch_routes", return_value=self.routes), \
+             patch("planner.planner.providers.fetch_weather") as fetch_weather:
+            browser = planner.plan_trip((40, -100), (41.4, -100), DEPARTURE, 20_000, 25, forecasts=forecasts)
+        fetch_weather.assert_not_called()
+        self.assertEqual(browser, server)
+        self.assertEqual(browser["recommendation"]["route_id"], "A")  # B is windier

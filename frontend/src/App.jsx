@@ -5,19 +5,21 @@ import RouteList from './components/RouteList.jsx'
 import RouteMap from './components/RouteMap.jsx'
 import TripForm from './components/TripForm.jsx'
 
+const PLANNING_MESSAGE = 'Finding routes and checking the forecast at every checkpoint…'
+
 export default function App() {
   const [plan, setPlan] = useState(null)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(false) // false, or the status message to show
   const [error, setError] = useState(null)
   const [selectedId, setSelectedId] = useState(null)
   const [hour, setHour] = useState(0)
   const [selectedCheckpoint, setSelectedCheckpoint] = useState(null)
 
   async function handleSubmit(trip) {
-    setLoading(true)
+    setLoading(PLANNING_MESSAGE)
     setError(null)
     try {
-      const result = await planTrip(trip)
+      const result = await planTrip(trip, setLoading)
       setPlan(result)
       setSelectedId(result.recommendation.route_id)
       setHour(0)
@@ -46,7 +48,7 @@ export default function App() {
           <h1>Weather-Aware Truck Routing</h1>
           <p>Compare three routes by the forecast your truck will actually drive through.</p>
         </header>
-        <TripForm onSubmit={handleSubmit} loading={loading} serverFields={error?.fields} />
+        <TripForm onSubmit={handleSubmit} loading={Boolean(loading)} serverFields={error?.fields} />
         {error && <div className="alert" role="alert">{error.message}</div>}
         {plan && (
           <RouteList
@@ -79,7 +81,7 @@ export default function App() {
         {loading && (
           <div className="map-overlay" role="status">
             <span className="spinner" aria-hidden="true" />
-            Finding routes and checking the forecast at every checkpoint…
+            {loading}
           </div>
         )}
         {!plan && !loading && (
